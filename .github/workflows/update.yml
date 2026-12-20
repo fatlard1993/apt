@@ -1,0 +1,52 @@
+name: update
+
+# Hourly, so a release in any repository in sources reaches apt within the hour; each change commits packages.txt,
+# which also keeps GitHub from switching off this schedule for a repository with no recent commits
+on:
+  schedule:
+    - cron: '23 * * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Rebuild and sign the index even when the .deb files are unchanged
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - run: command -v apt-ftparchive || (sudo apt-get update -q && sudo apt-get install -yq apt-utils)
+      - name: update
+        id: update
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
+          FORCE: ${{ inputs.force || false }}
+        run: ./update.sh
+      - name: apt installs every package it serves, on Debian
+        if: steps.update.outputs.changed == 'true'
+        run: |
+          docker run --rm -v "$PWD/packages.txt:/packages.txt:ro" -e "REPO=$GITHUB_REPOSITORY" debian:stable sh -ec '
+            apt-get update -q && apt-get install -yq curl ca-certificates
+            curl -fsSL --create-dirs -o /etc/apt/keyrings/fatlard1993.gpg "https://github.com/$REPO/releases/download/packages/fatlard1993.gpg"
+            echo "deb [signed-by=/etc/apt/keyrings/fatlard1993.gpg] https://github.com/$REPO/releases/download/packages/ ./" > /etc/apt/sources.list.d/fatlard1993.list
+            apt-get update -q
+            for name in $(grep _amd64.deb /packages.txt | cut -d_ -f1 | sort -u); do apt-get install -yq "$name"; done'
+      - name: record what it serves
+        if: steps.update.outputs.changed == 'true'
+        run: |
+          git diff --quiet packages.txt && exit 0
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add packages.txt
+          git commit -qm "Serve $(tr '\n' ' ' < packages.txt)"
+          git push -q
